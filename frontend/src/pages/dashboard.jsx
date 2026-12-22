@@ -11,6 +11,7 @@ import BlockchainStatusBadge from "../components/BlockchainStatusBadge";
 import { TableDensityControl, useTableDensity } from "../components/TableDensityControl";
 import { SkeletonStatCard, SkeletonTableRow } from "../components/Skeleton";
 import Pagination from "../components/Pagination";
+import FilterChips from "../components/FilterChips";
 import { usePaymentEvents } from "../hooks/usePaymentEvents";
 import { usePaymentStream } from "../hooks/usePaymentStream";
 import { useOnlineStatus } from "../hooks/useOnlineStatus";
@@ -29,6 +30,12 @@ import {
   loadDashboardSummary,
   loadDashboardSyncStatus,
 } from "../hooks/useDashboardLoader";
+import {
+  getSchool,
+  getStudent,
+  registerStudent,
+  updateStudent,
+} from "../services/api";
 
 const DEFAULT_PAGE_SIZE = 20;
 const OPTIMISTIC_STUDENT_FIELDS = ["name", "class", "parentEmail", "parentPhone", "reminderOptOut"];
@@ -66,6 +73,11 @@ function Dashboard() {
   const [editingStudent, setEditingStudent]   = useState(null);
   const [editingStudentData, setEditingStudentData] = useState(null);
   const [mutationToast, setMutationToast] = useState("");
+
+  // CSV student import — backing state for the onboarding empty-state action.
+  const [importMessage, setImportMessage]         = useState(null);
+  const [importingStudents, setImportingStudents] = useState(false);
+  const importInputRef = useRef(null);
 
   // Table density (compact / default / comfortable) — Issue #113
   const { density, setDensity } = useTableDensity();
@@ -222,6 +234,57 @@ function Dashboard() {
   function handleCloseForm() {
     setEditingStudent(null);
     setEditingStudentData(null);
+  }
+
+  // Minimal CSV import for the onboarding empty state. Each row is created
+  // through the existing POST /students endpoint; row-level failures are
+  // reported as a partial import instead of aborting the whole file.
+  async function handleStudentImport(e) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setImportingStudents(true);
+    setImportMessage(null);
+    try {
+      const text = await file.text();
+      const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const header = lines.shift()?.toLowerCase() ?? "";
+      if (!header.includes("name")) {
+        setImportMessage({ type: "error", text: "The CSV must start with a header row containing a name column." });
+        return;
+      }
+      let imported = 0;
+      for (const line of lines) {
+        const [name, className = "", parentEmail = "", parentPhone = ""] = line.split(",");
+        if (!name?.trim()) continue;
+        try {
+          await registerStudent({
+            name: name.trim(),
+            class: className.trim(),
+            parentEmail: parentEmail.trim(),
+            parentPhone: parentPhone.trim(),
+          });
+          imported += 1;
+        } catch {
+          // Row failed — counted in the partial-import summary below.
+        }
+      }
+      setImportMessage({
+        type: imported === 0 ? "error" : "success",
+        text: imported === 0
+          ? "No students could be imported. Check the CSV rows and try again."
+          : `Imported ${imported} of ${lines.length} students.`,
+      });
+      if (imported > 0) {
+        invalidateDashboardData();
+        fetchSummary();
+        fetchStudents(null, debouncedSearch, statusFilter, classFilter);
+      }
+    } catch {
+      setImportMessage({ type: "error", text: "Could not read the selected file." });
+    } finally {
+      setImportingStudents(false);
+    }
   }
 
   function handleSaveStudent() {
