@@ -7,7 +7,7 @@ import { getErrorMessage } from "../utils/errorMessages";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-export default function StudentForm({ student, onClose, onSave, onOptimisticUpdate, onRollback }) {
+export default function StudentForm({ student, onClose, onSave, onMutate, onOptimisticUpdate, onRollback }) {
   const { t } = useTranslation();
   const [formData, setFormData] = useState({
     name: "",
@@ -90,8 +90,17 @@ export default function StudentForm({ student, onClose, onSave, onOptimisticUpda
       for (const field of ["reminderOptOut", "paymentConfirmationOptOut", "disputeUpdateOptOut"]) {
         if (updates[field] === Boolean(student[field])) delete updates[field];
       }
-      onOptimisticUpdate?.(student.studentId, updates);
-      await updateStudent(student.studentId, updates);
+      if (onMutate) {
+        // Preferred path (#862): the parent runs the mutation through the
+        // shared optimistic helper, which snapshots prior values, applies the
+        // safe subset, rolls back on failure, and reconciles the server
+        // entity on success.
+        await onMutate(student.studentId, updates);
+      } else {
+        // Legacy callers: apply the optimistic update, then confirm.
+        onOptimisticUpdate?.(student.studentId, updates);
+        await updateStudent(student.studentId, updates);
+      }
       setSuccess(t("studentForm.updateSuccess"));
       setTimeout(() => {
         if (onSave) onSave();
@@ -103,7 +112,7 @@ export default function StudentForm({ student, onClose, onSave, onOptimisticUpda
         ? t("studentForm.stale", { defaultValue: "Someone else changed this — please refresh" })
         : getErrorMessage(data?.code, data?.error) || t("studentForm.updateFailed");
       setError(message);
-      onRollback?.(message);
+      if (!onMutate) onRollback?.(message);
     } finally {
       setLoading(false);
     }

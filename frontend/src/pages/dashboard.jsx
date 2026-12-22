@@ -24,6 +24,13 @@ import {
 import { DEFAULT_CLASS_OPTIONS, loadSchoolClassOptions } from "../utils/classOptions";
 import { formatRelative } from "../utils/dateTime";
 import { isRetryable } from "../utils/retryClassification";
+import { useOptimisticAction } from "../hooks/useOptimisticAction";
+import {
+  mergeServerEntity,
+  pickServerEntity,
+  restoreFields,
+  snapshotFields,
+} from "../utils/optimisticReconcile";
 import {
   invalidateDashboardData,
   loadDashboardStudents,
@@ -131,7 +138,52 @@ function Dashboard() {
   // Holds the AbortController for the most-recent fetchStudents call so
   // superseded (stale) requests can be cancelled before the next one starts.
   const studentsAbortRef = useRef(null);
-  const optimisticStudentRef = useRef(null);
+
+  // Optimistic edits for student PROFILE metadata only (#862,
+  // docs/optimistic-update-policy.md). The shared hook snapshots the prior
+  // field values, applies the safe subset immediately, rolls the snapshot back
+  // on failure (surfacing the reason), and reconciles the student entity the
+  // server returned on success — never the local echo.
+  const optimisticStudent = useOptimisticAction({
+    getSnapshot: () => students.map((student) => ({
+      studentId: student.studentId,
+      previous: snapshotFields(student, OPTIMISTIC_STUDENT_FIELDS),
+    })),
+    onOptimisticApply: ({ studentId, updates }) => {
+      setStudents((previous) => previous.map((student) => (
+        student.studentId === studentId
+          ? { ...student, ...safeStudentUpdates(updates) }
+          : student
+      )));
+    },
+    onRollback: (value, snapshot) => {
+      const prior = (snapshot || []).find((entry) => entry.studentId === value?.studentId);
+      if (prior) {
+        setStudents((previous) => previous.map((student) => (
+          student.studentId === prior.studentId
+            ? restoreFields(student, prior.previous)
+            : student
+        )));
+      }
+      setMutationToast("Student update failed. Previous values restored.");
+      setTimeout(() => setMutationToast(""), 5000);
+    },
+    onError: (err) => {
+      setMutationToast(
+        `Student update failed. Previous values restored. ${
+          err?.response?.data?.error || err?.message || ""
+        }`.trim()
+      );
+      setTimeout(() => setMutationToast(""), 5000);
+    },
+    onFulfilled: (_value, result) => {
+      const serverStudent = pickServerEntity(result);
+      if (serverStudent && serverStudent.studentId) {
+        setStudents((previous) => mergeServerEntity(previous, serverStudent, "studentId"));
+      }
+      invalidateDashboardData();
+    },
+  });
 
   useEffect(() => {
     clearTimeout(searchDebounceRef.current);
@@ -236,94 +288,29 @@ function Dashboard() {
     setEditingStudentData(null);
   }
 
-  // Minimal CSV import for the onboarding empty state. Each row is created
-  // through the existing POST /students endpoint; row-level failures are
-  // reported as a partial import instead of aborting the whole file.
-  async function handleStudentImport(e) {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
-    setImportingStudents(true);
-    setImportMessage(null);
-    try {
-      const text = await file.text();
-      const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-      const header = lines.shift()?.toLowerCase() ?? "";
-      if (!header.includes("name")) {
-        setImportMessage({ type: "error", text: "The CSV must start with a header row containing a name column." });
-        return;
-      }
-      let imported = 0;
-      for (const line of lines) {
-        const [name, className = "", parentEmail = "", parentPhone = ""] = line.split(",");
-        if (!name?.trim()) continue;
-        try {
-          await registerStudent({
-            name: name.trim(),
-            class: className.trim(),
-            parentEmail: parentEmail.trim(),
-            parentPhone: parentPhone.trim(),
-          });
-          imported += 1;
-        } catch {
-          // Row failed — counted in the partial-import summary below.
-        }
-      }
-      setImportMessage({
-        type: imported === 0 ? "error" : "success",
-        text: imported === 0
-          ? "No students could be imported. Check the CSV rows and try again."
-          : `Imported ${imported} of ${lines.length} students.`,
-      });
-      if (imported > 0) {
-        invalidateDashboardData();
-        fetchSummary();
-        fetchStudents(null, debouncedSearch, statusFilter, classFilter);
-      }
-    } catch {
-      setImportMessage({ type: "error", text: "Could not read the selected file." });
-    } finally {
-      setImportingStudents(false);
-    }
-  }
-
   function handleSaveStudent() {
     invalidateDashboardData();
     handleCloseForm();
     fetchStudents(cursor, debouncedSearch, statusFilter, classFilter);
   }
 
-  function handleOptimisticStudentUpdate(studentId, updates) {
-    const current = students.find((student) => student.studentId === studentId);
-    if (!current) return;
-    const safeUpdates = Object.fromEntries(
+  // Only reversible, non-financial profile fields may be applied optimistically;
+  // any other keys in the payload are dropped before local state is touched.
+  function safeStudentUpdates(updates) {
+    return Object.fromEntries(
       OPTIMISTIC_STUDENT_FIELDS
-        .filter((field) => Object.prototype.hasOwnProperty.call(updates, field))
+        .filter((field) => Object.prototype.hasOwnProperty.call(updates || {}, field))
         .map((field) => [field, updates[field]])
     );
-    optimisticStudentRef.current = {
-      studentId,
-      previous: Object.fromEntries(
-        OPTIMISTIC_STUDENT_FIELDS.map((field) => [field, current[field]])
-      ),
-    };
-    setStudents((previous) => previous.map((student) => (
-      student.studentId === studentId ? { ...student, ...safeUpdates } : student
-    )));
   }
 
-  function handleOptimisticStudentRollback(reason) {
-    const snapshot = optimisticStudentRef.current;
-    optimisticStudentRef.current = null;
-    if (snapshot) {
-      setStudents((previous) => previous.map((student) => (
-        student.studentId === snapshot.studentId
-          ? { ...student, ...snapshot.previous }
-          : student
-      )));
-    }
-    setMutationToast(`Student update failed. Previous values restored. ${reason}`);
-    setTimeout(() => setMutationToast(""), 5000);
+  // Single entry point for student profile mutations: routes the optimistic
+  // apply, rollback and server reconcile through the shared hook.
+  function handleStudentMutate(studentId, updates) {
+    return optimisticStudent.execute(
+      { studentId, updates },
+      () => updateStudent(studentId, updates)
+    );
   }
 
   // Toggle expanded detail row for a student — Issue #113
@@ -919,8 +906,7 @@ function Dashboard() {
           student={editingStudentData}
           onClose={handleCloseForm}
           onSave={handleSaveStudent}
-          onOptimisticUpdate={handleOptimisticStudentUpdate}
-          onRollback={handleOptimisticStudentRollback}
+          onMutate={handleStudentMutate}
         />
       )}
     </>

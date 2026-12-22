@@ -15,6 +15,7 @@ import DisputeStatusTracker from "../components/DisputeStatusTracker";
 import { useTranslation } from "react-i18next";
 import TimestampDisplay, { DISPLAY_MODE } from "../components/TimestampDisplay";
 import { useAdminAuthContext } from "../hooks/AdminAuthContext";
+import { mergeServerEntity, pickServerEntity } from "../utils/optimisticReconcile";
 
 const STATUS_META = {
   open:         { cls: "badge-success", labelKey: "status.dispute.open" },
@@ -51,8 +52,12 @@ function ResolveForm({ dispute, onResolved }) {
     setError(null);
     setSubmitting(true);
     try {
+      // Dispute status transitions stay server-confirmed (#862,
+      // docs/optimistic-update-policy.md): the card never switches to the new
+      // status from a local echo. The whole axios response is handed back so
+      // the page can reconcile the dispute entity the server returned.
       const res = await resolveDispute(dispute._id, { resolutionNote: note.trim(), status });
-      onResolved(res.data);
+      onResolved(res);
     } catch (err) {
       setError(getErrorMessage(err.response?.data?.code, err.response?.data?.error) || t("disputes.failedToResolve"));
     } finally {
@@ -259,8 +264,16 @@ function DisputesContent() {
     setPage(1);
   }
 
-  function handleResolved(updated) {
-    setDisputes(prev => prev.map(d => d._id === updated._id ? updated : d));
+  function handleResolved(response) {
+    // Success path (#862): reconcile the dispute entity the SERVER returned.
+    // When the payload carries no usable entity, re-fetch the page instead of
+    // writing a locally composed echo into the list.
+    const serverDispute = pickServerEntity(response);
+    if (serverDispute && serverDispute._id) {
+      setDisputes(prev => mergeServerEntity(prev, serverDispute));
+    } else {
+      fetchDisputes(page);
+    }
     setExpanded(null);
   }
 
