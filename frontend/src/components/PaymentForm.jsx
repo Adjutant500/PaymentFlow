@@ -11,7 +11,7 @@ import VirtualTransactionList from "./VirtualTransactionList";
 import { useSessionGuard } from "../hooks/useSessionGuard";
 import { useSessionExpiryWarning } from "../hooks/useSessionExpiryWarning";
 import PaymentConfirmationStep from "./PaymentConfirmationStep";
-import { getErrorMessage } from "../utils/errorMessages";
+import { getErrorMessage, getPaymentErrorField } from "../utils/errorMessages";
 import { IconCopy, IconCheck, IconAlertTriangle, IconSearch, IconDownload } from "./Icons";
 import TimestampDisplay from "./TimestampDisplay";
 
@@ -85,6 +85,7 @@ export default function PaymentForm({ initialStudentId = "", schoolSlug = "", di
   const [paymentPlan, setPaymentPlan]         = useState(null);
   const [paymentsLoading, setPaymentsLoading] = useState(false);
   const [error, setError]                     = useState("");
+  const [errorField, setErrorField]           = useState(null);
   const [loading, setLoading]                 = useState(false);
   const [copied, setCopied]                   = useState(null);
   const [hasDeletedPayments, setHasDeletedPayments] = useState(false);
@@ -148,6 +149,8 @@ export default function PaymentForm({ initialStudentId = "", schoolSlug = "", di
   function handleStudentIdChange(e) {
     const value = e.target.value;
     setStudentId(value);
+    // Editing the identifier clears both the message and the field highlight.
+    setErrorField(null);
     if (debounceRef.current) clearTimeout(debounceRef.current);
   }
 
@@ -216,6 +219,7 @@ export default function PaymentForm({ initialStudentId = "", schoolSlug = "", di
     lookupAbortRef.current = controller;
 
     setError("");
+    setErrorField(null);
     setStudent(null);
     setInstructions(null);
     setIntent(null);
@@ -299,10 +303,14 @@ export default function PaymentForm({ initialStudentId = "", schoolSlug = "", di
       // "ERR_CANCELED".  Silently ignore them — a newer request is already
       // in flight and will update the UI when it resolves.
       if (err?.name === "CanceledError" || err?.code === "ERR_CANCELED") return;
+      const code = err.response?.data?.code;
       setError(
-        getErrorMessage(err.response?.data?.code, err.response?.data?.error) ||
-        t("paymentForm.studentNotFound")
+        getErrorMessage(code, err.response?.data?.error) ||
+        t("paymentForm.studentNotFound", { defaultValue: "We could not find that student ID." })
       );
+      // Map the taxonomy code onto the offending input so the operator sees
+      // exactly which field to fix instead of a generic toast (#859).
+      setErrorField(typeof getPaymentErrorField === "function" ? getPaymentErrorField(code) : null);
       errorRef.current?.focus();
     } finally {
       // Only clear loading state when *this* controller is still the current
@@ -493,6 +501,9 @@ export default function PaymentForm({ initialStudentId = "", schoolSlug = "", di
                 }}
                 required
                 className="form-input"
+                aria-invalid={errorField === "student" ? "true" : undefined}
+                aria-describedby={errorField === "student" ? "payment-form-error" : undefined}
+                style={errorField === "student" ? { borderColor: "var(--danger)" } : undefined}
               />
             </div>
             <button type="submit" disabled={loading || disabled} className="btn btn-dark" style={{ width: "100%" }}>
@@ -527,7 +538,7 @@ export default function PaymentForm({ initialStudentId = "", schoolSlug = "", di
           )}
 
           {error && !rateExpired && (
-            <div ref={errorRef} role="alert" tabIndex="-1" className="alert alert-danger" style={{ marginTop: "1rem" }}>
+            <div id="payment-form-error" ref={errorRef} role="alert" tabIndex="-1" className="alert alert-danger" style={{ marginTop: "1rem" }}>
               <IconAlertTriangle size={15} />
               <span>{error}</span>
             </div>

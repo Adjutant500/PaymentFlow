@@ -129,3 +129,19 @@ When integrating with PaymentFlow:
    - `PROVIDER`: For 502 errors, queue for background polling or retry.
 2. **Key on `error.code`** for fine-grained UX (e.g. `AMOUNT_TOO_LOW` vs `MISSING_MEMO`).
 3. **Never parse `error.message`** strings, as messages may be localized or improved in future releases.
+
+## Frontend mapping (#859)
+
+`frontend/src/utils/errorMessages.js` is the single frontend source of truth for
+this taxonomy:
+
+- `ERROR_MESSAGES` carries one human-readable entry per taxonomy code, mirrored
+  key-for-key in `frontend/src/i18n/locales/en.js` (`errors.*`) with full fr/es
+  parity enforced by `scripts/check-i18n-keys.js`.
+- `getPaymentErrorField(code)` maps codes to the owning payment-form input
+  (`amount`, `asset`, or `student`) so `PaymentForm` and
+  `PaymentConfirmationStep` can flag the offending control instead of
+  flattening every rejection into one toast.
+- Unknown codes resolve to the stable generic message plus the raw code
+  (`… (code: SOME_CODE)`), giving support an escalation handle without exposing
+  server internals.
