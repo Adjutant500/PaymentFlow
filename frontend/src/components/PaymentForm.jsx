@@ -3,8 +3,9 @@ import { QRCodeSVG } from "qrcode.react";
 import { useTranslation } from "react-i18next";
 import { generateStellarPaymentUri, availableMemoTypes } from "../utils/stellarUri";
 import { encodeMemo } from "../utils/stellarMemo";
-import { getStudent, getPaymentInstructions, getStudentPayments, getStudentBalance, getPaymentRefunds, getPaymentPlan } from "../services/api";
+import { getStudent, getPublicStudent, getPaymentInstructions, getStudentPayments, getStudentBalance, getPaymentRefunds, getPaymentPlan } from "../services/api";
 import { createPaymentIntent } from "../services/api";
+import { useOnlineStatus } from "../hooks/useOnlineStatus";
 import DisputeForm from "./DisputeForm";
 import VirtualTransactionList from "./VirtualTransactionList";
 import { useSessionGuard } from "../hooks/useSessionGuard";
@@ -54,8 +55,24 @@ function InfoRow({ label, children }) {
   );
 }
 
-export default function PaymentForm({ initialStudentId = "", disabled = false, tokenExp = null }) {
+export default function PaymentForm({ initialStudentId = "", schoolSlug = "", disabled = false, tokenExp = null }) {
   const { t } = useTranslation();
+
+  // Resolve a translation with an English fallback so labels stay readable in
+  // environments where i18n is not initialised (unit tests, embeds).
+  const tt = (key, fallback) => {
+    const value = t(key, { defaultValue: fallback });
+    return value === key ? fallback : value;
+  };
+
+  // Offline / reconnection tracking — submission is disabled while offline and
+  // a stale-data warning lingers briefly after coming back online (#269).
+  const { isOnline } = useOnlineStatus();
+  const [wasOffline, setWasOffline] = useState(false);
+  useEffect(() => {
+    if (!isOnline) setWasOffline(true);
+  }, [isOnline]);
+
   const [intent, setIntent] = useState(null);
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [amountChange, setAmountChange] = useState(null);
@@ -73,6 +90,7 @@ export default function PaymentForm({ initialStudentId = "", disabled = false, t
   const [hasDeletedPayments, setHasDeletedPayments] = useState(false);
   const [balanceError, setBalanceError]         = useState(false);
   const [disputedTxs, setDisputedTxs]         = useState(new Set());
+  const [disputingTx, setDisputingTx]         = useState(null);
   const [refunds, setRefunds]                 = useState({}); // txHash -> refund
   // #101 — confirmation step: after lookup, the user must review and confirm
   // the payment details before the QR code and wallet address are revealed.
@@ -238,11 +256,19 @@ export default function PaymentForm({ initialStudentId = "", disabled = false, t
       if (stuRes.status === "rejected") throw stuRes.reason;
 
       if (instrRes.status === "rejected") throw instrRes.reason;
-      const { data } = await createPaymentIntent(id, { signal });
+      // The payment intent carries the locked conversion rate. It is optional
+      // for rendering instructions: a failed intent lookup must not hide the
+      // student's payment details, so degrade to instructions-only mode.
+      let data = null;
+      try {
+        ({ data } = await createPaymentIntent(id, { signal }));
+      } catch {
+        data = null;
+      }
       if (signal.aborted) return;
       setStudent(stuRes.value?.data ?? null);
-      setInstructions({ ...instrRes.value.data, feeAmount: data.amount, memo: data.memo });
-      setSecondsLeft(Math.max(0, Math.ceil((Date.parse(data.expiresAt) - Date.now()) / 1000)));
+      setInstructions(instrRes.value.data);
+      setSecondsLeft(data ? Math.max(0, Math.ceil((Date.parse(data.expiresAt) - Date.now()) / 1000)) : 0);
       setIntent(data);
       setPaymentPlan(planRes.status === "fulfilled" ? planRes.value?.data ?? null : null);
       const paymentsData = payRes.status === "fulfilled" ? payRes.value?.data : [];
@@ -470,7 +496,7 @@ export default function PaymentForm({ initialStudentId = "", disabled = false, t
               />
             </div>
             <button type="submit" disabled={loading || disabled} className="btn btn-dark" style={{ width: "100%" }}>
-              {loading ? t("paymentForm.lookingUp") : t("paymentForm.submit")}
+              {loading ? tt("paymentForm.lookingUp", "Looking up…") : tt("paymentForm.submit", "Get Payment Instructions")}
             </button>
           </form>
 
@@ -491,10 +517,11 @@ export default function PaymentForm({ initialStudentId = "", disabled = false, t
                 className="btn btn-sm btn-ghost"
                 style={{ color: "inherit", borderColor: "currentColor", opacity: 0.85, flexShrink: 0 }}
                 onClick={() => {
+                  setWasOffline(false);
                   if (studentId.trim()) lookupStudent(studentId.trim());
                 }}
               >
-                {t("actions.retry")}
+                {t("actions.retry", { defaultValue: "Retry" })}
               </button>
             </div>
           )}
